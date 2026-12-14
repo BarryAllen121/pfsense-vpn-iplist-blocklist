@@ -1,0 +1,108 @@
+name: Sync VPN IP Blocklists for OpnSense
+
+on:
+  schedule:
+    - cron: '0 */12 * * *' # Every 12 hours UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-list:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download, validate and merge IP lists
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import ipaddress
+          import urllib.request
+          from pathlib import Path
+
+          base = 'https://raw.githubusercontent.com/Joe12387/open-source-vpn-ip-lists/master/'
+          vpn_sources = [
+              ('AirVPN', base + 'airvpn.txt'),
+              ('IVPN', base + 'ivpn.txt'),
+              ('Mullvad', base + 'mullvad.txt'),
+              ('NordVPN', base + 'nordvpn.txt'),
+              ('OVPN', base + 'ovpn.txt'),
+              ('Private Internet Access (PIA)', base + 'pia.txt'),
+              ('ProtonVPN', base + 'protonvpn.txt'),
+              ('RiseupVPN', base + 'riseupvpn.txt'),
+              ('Surfshark', base + 'surfshark.txt'),
+              ('Windscribe', base + 'windscribe.txt'),
+          ]
+
+          # ============================================================
+          # ADD YOUR OWN SOURCES HERE (name, direct raw TXT URL)
+          # Remove the leading # from a line to enable that source.
+          # Add as many lines as needed, separated by commas.
+          # Example:
+          # ('My Other Blocklist', 'https://example.com/blocklist.txt'),
+          # ============================================================
+          extra_sources = [
+              # ('Additional List 1', 'https://example.com/list1.txt'),
+              # ('Additional List 2', 'https://example.com/list2.txt'),
+          ]
+          # ============================================================
+
+          sources = vpn_sources + extra_sources
+          grouped = ['# Grouped IP lists - informational only; not for OpnSense alias import', '']
+          all_v4, all_v6 = set(), set()
+
+          for name, url in sources:
+              request = urllib.request.Request(url, headers={'User-Agent': 'vpn-blocklist-sync/1.0'})
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  raw = response.read().decode('utf-8-sig')
+              entries = set()
+              for line_number, line in enumerate(raw.splitlines(), 1):
+                  line = line.strip()
+                  if not line or line.startswith('#'):
+                      continue
+                  # Accept one IPv4/IPv6 host or CIDR network per line.
+                  # Reject domains, HTML, adblock syntax, and other formats.
+                  try:
+                      entry = ipaddress.ip_network(line, strict=True)
+                  except ValueError as exc:
+                      raise ValueError(f'{name} line {line_number}: invalid IP/CIDR {line!r}') from exc
+                  entries.add(entry)
+              if not entries:
+                  raise ValueError(f'{name}: empty list; refusing to replace existing output')
+
+              ordered = sorted(entries, key=lambda x: (x.version, int(x.network_address), x.prefixlen))
+              grouped.extend(['# ========================================', f'# Source: {name}', '# ========================================'])
+              grouped.extend(str(x.network_address) if x.prefixlen == x.max_prefixlen else str(x) for x in ordered)
+              grouped.append('')
+              all_v4.update(x for x in entries if x.version == 4)
+              all_v6.update(x for x in entries if x.version == 6)
+              print(f'{name}: {len(entries)} entries')
+
+          def format_entry(x):
+              return str(x.network_address) if x.prefixlen == x.max_prefixlen else str(x)
+
+          def sort_entries(entries):
+              return sorted(entries, key=lambda x: (int(x.network_address), x.prefixlen))
+
+          # Files are written only after all sources validate successfully.
+          Path('vpn_providers_grouped.txt').write_text('\n'.join(grouped).rstrip() + '\n', encoding='utf-8')
+          Path('vpn_blocklist_ipv4.txt').write_text(''.join(format_entry(x) + '\n' for x in sort_entries(all_v4)), encoding='utf-8')
+          Path('vpn_blocklist_ipv6.txt').write_text(''.join(format_entry(x) + '\n' for x in sort_entries(all_v6)), encoding='utf-8')
+          print(f'Unique entries: IPv4={len(all_v4)}, IPv6={len(all_v6)}')
+          PYCODE
+
+      - name: Commit and push if changed
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add vpn_providers_grouped.txt vpn_blocklist_ipv4.txt vpn_blocklist_ipv6.txt
+          if git diff --staged --quiet; then
+            echo "No changes found. Skipping commit."
+          else
+            git commit -m "Auto-update: Sync VPN and additional IP blocklists"
+            git push
+          fi
